@@ -18,11 +18,15 @@ import dnnlib
 from torch_utils import distributed as dist
 from training import dataset
 
+# Ajuste para rodar no Mac: Inception no MPS e soma das estatísticas na CPU em float64
+DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu')
+ACC = torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu')
+
 #----------------------------------------------------------------------------
 
 def calculate_inception_stats(
     image_path, num_expected=None, seed=0, max_batch_size=64,
-    num_workers=3, prefetch_factor=2, device=torch.device('cuda'),
+    num_workers=3, prefetch_factor=2, device=DEVICE,
 ):
     # Rank 0 goes first.
     if dist.get_rank() != 0:
@@ -31,7 +35,7 @@ def calculate_inception_stats(
     # Load Inception-v3 model.
     # This is a direct PyTorch translation of http://download.tensorflow.org/models/image/imagenet/inception-2015-12-05.tgz
     dist.print0('Loading Inception-v3 model...')
-    detector_url = 'https://api.ngc.nvidia.com/v2/models/nvidia/research/stylegan3/versions/1/files/metrics/inception-2015-12-05.pkl'
+    detector_url = os.environ.get('INCEPTION_PKL', 'https://api.ngc.nvidia.com/v2/models/nvidia/research/stylegan3/versions/1/files/metrics/inception-2015-12-05.pkl')
     detector_kwargs = dict(return_features=True)
     feature_dim = 2048
     with dnnlib.util.open_url(detector_url, verbose=(dist.get_rank() == 0)) as f:
@@ -57,15 +61,15 @@ def calculate_inception_stats(
 
     # Accumulate statistics.
     dist.print0(f'Calculating statistics for {len(dataset_obj)} images...')
-    mu = torch.zeros([feature_dim], dtype=torch.float64, device=device)
-    sigma = torch.zeros([feature_dim, feature_dim], dtype=torch.float64, device=device)
+    mu = torch.zeros([feature_dim], dtype=torch.float64, device=ACC)
+    sigma = torch.zeros([feature_dim, feature_dim], dtype=torch.float64, device=ACC)
     for images, _labels in tqdm.tqdm(data_loader, unit='batch', disable=(dist.get_rank() != 0)):
         torch.distributed.barrier()
         if images.shape[0] == 0:
             continue
         if images.shape[1] == 1:
             images = images.repeat([1, 3, 1, 1])
-        features = detector_net(images.to(device), **detector_kwargs).to(torch.float64)
+        features = detector_net(images.to(device), **detector_kwargs).to(ACC).to(torch.float64)
         mu += features.sum(0)
         sigma += features.T @ features
 
@@ -81,7 +85,7 @@ def calculate_inception_stats(
 
 def calculate_fid_from_inception_stats(mu, sigma, mu_ref, sigma_ref):
     m = np.square(mu - mu_ref).sum()
-    s, _ = scipy.linalg.sqrtm(np.dot(sigma, sigma_ref), disp=False)
+    s = scipy.linalg.sqrtm(np.dot(sigma, sigma_ref)) # scipy novo não aceita disp=False
     fid = m + np.trace(sigma + sigma_ref - s * 2)
     return float(np.real(fid))
 
