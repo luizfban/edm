@@ -69,6 +69,46 @@ def edm_sampler(
     return x_next
 
 #----------------------------------------------------------------------------
+# Modificação do projeto: sampler multistep de 2a ordem (Adams-Bashforth 2).
+# Em vez de avaliar a rede duas vezes por passo (Heun), reaproveita a derivada
+# do passo anterior. Cada passo custa 1 avaliação da rede (NFE), então com o
+# mesmo orçamento de NFE o número de passos quase dobra.
+
+def ab2_sampler(
+    net, latents, class_labels=None, randn_like=torch.randn_like,
+    num_steps=18, sigma_min=0.002, sigma_max=80, rho=7, **unused_kwargs,
+):
+    sigma_min = max(sigma_min, net.sigma_min)
+    sigma_max = min(sigma_max, net.sigma_max)
+
+    # Mesma discretização de tempo do EDM (rho = 7).
+    step_indices = torch.arange(num_steps, dtype=FLOAT, device=latents.device)
+    t_steps = (sigma_max ** (1 / rho) + step_indices / (num_steps - 1) * (sigma_min ** (1 / rho) - sigma_max ** (1 / rho))) ** rho
+    t_steps = torch.cat([net.round_sigma(t_steps), torch.zeros_like(t_steps[:1])]) # t_N = 0
+
+    x_next = latents.to(FLOAT) * t_steps[0]
+    d_prev, h_prev = None, None
+    for i, (t_cur, t_next) in enumerate(zip(t_steps[:-1], t_steps[1:])): # 0, ..., N-1
+        x_cur = x_next
+        h = t_next - t_cur
+
+        # Derivada da ODE no ponto atual (1 NFE).
+        denoised = net(x_cur, t_cur, class_labels).to(FLOAT)
+        d_cur = (x_cur - denoised) / t_cur
+
+        if d_prev is None:
+            # Primeiro passo: Euler, pois ainda não há derivada anterior.
+            x_next = x_cur + h * d_cur
+        else:
+            # Adams-Bashforth 2 com passos de tamanho variável.
+            r = h / (2 * h_prev)
+            x_next = x_cur + h * ((1 + r) * d_cur - r * d_prev)
+
+        d_prev, h_prev = d_cur, h
+
+    return x_next
+
+#----------------------------------------------------------------------------
 # Generalized ablation sampler, representing the superset of all sampling
 # methods discussed in the paper.
 
@@ -239,12 +279,13 @@ def parse_int_list(s):
 @click.option('--S_max', 'S_max',          help='Stoch. max noise level', metavar='FLOAT',                          type=click.FloatRange(min=0), default='inf', show_default=True)
 @click.option('--S_noise', 'S_noise',      help='Stoch. noise inflation', metavar='FLOAT',                          type=float, default=1, show_default=True)
 
+@click.option('--sampler', 'sampler_name', help='Sampler: edm (Heun) ou ab2 (modificacao)', metavar='edm|ab2',   type=click.Choice(['edm', 'ab2']), default='edm', show_default=True)
 @click.option('--solver',                  help='Ablate ODE solver', metavar='euler|heun',                          type=click.Choice(['euler', 'heun']))
 @click.option('--disc', 'discretization',  help='Ablate time step discretization {t_i}', metavar='vp|ve|iddpm|edm', type=click.Choice(['vp', 've', 'iddpm', 'edm']))
 @click.option('--schedule',                help='Ablate noise schedule sigma(t)', metavar='vp|ve|linear',           type=click.Choice(['vp', 've', 'linear']))
 @click.option('--scaling',                 help='Ablate signal scaling s(t)', metavar='vp|none',                    type=click.Choice(['vp', 'none']))
 
-def main(network_pkl, outdir, subdirs, seeds, class_idx, max_batch_size, device=DEVICE, **sampler_kwargs):
+def main(network_pkl, outdir, subdirs, seeds, class_idx, max_batch_size, sampler_name, device=DEVICE, **sampler_kwargs):
     """Generate random images using the techniques described in the paper
     "Elucidating the Design Space of Diffusion-Based Generative Models".
 
@@ -300,6 +341,8 @@ def main(network_pkl, outdir, subdirs, seeds, class_idx, max_batch_size, device=
         sampler_kwargs = {key: value for key, value in sampler_kwargs.items() if value is not None}
         have_ablation_kwargs = any(x in sampler_kwargs for x in ['solver', 'discretization', 'schedule', 'scaling'])
         sampler_fn = ablation_sampler if have_ablation_kwargs else edm_sampler
+        if sampler_name == 'ab2':
+            sampler_fn = ab2_sampler
         images = sampler_fn(net, latents, class_labels, randn_like=rnd.randn_like, **sampler_kwargs)
 
         # Save images.
