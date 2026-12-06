@@ -109,6 +109,48 @@ def ab2_sampler(
     return x_next
 
 #----------------------------------------------------------------------------
+# Segunda versão: multistep de 2a ordem em log(sigma), sobre a saída da rede.
+# Com u = log(sigma) a ODE vira dx/du = x - D(x), e a parte linear (x) tem
+# solução exata. Só a saída D da rede é extrapolada, e ela varia bem menos que
+# a derivada (x - D) / sigma quando sigma é pequeno. É o DPM-Solver++(2M)
+# (Lu et al., 2022) escrito para a parametrização do EDM.
+
+def ab2log_sampler(
+    net, latents, class_labels=None, randn_like=torch.randn_like,
+    num_steps=18, sigma_min=0.002, sigma_max=80, rho=7, **unused_kwargs,
+):
+    sigma_min = max(sigma_min, net.sigma_min)
+    sigma_max = min(sigma_max, net.sigma_max)
+
+    # Mesma discretização de tempo do EDM (rho = 7).
+    step_indices = torch.arange(num_steps, dtype=FLOAT, device=latents.device)
+    t_steps = (sigma_max ** (1 / rho) + step_indices / (num_steps - 1) * (sigma_min ** (1 / rho) - sigma_max ** (1 / rho))) ** rho
+    t_steps = torch.cat([net.round_sigma(t_steps), torch.zeros_like(t_steps[:1])]) # t_N = 0
+
+    x_next = latents.to(FLOAT) * t_steps[0]
+    den_prev, h_prev = None, None
+    for i, (t_cur, t_next) in enumerate(zip(t_steps[:-1], t_steps[1:])): # 0, ..., N-1
+        x_cur = x_next
+        denoised = net(x_cur, t_cur, class_labels).to(FLOAT) # 1 NFE
+
+        if t_next == 0:
+            # Último passo (sigma = 0): a imagem é a própria saída da rede.
+            x_next = denoised
+            break
+        h = torch.log(t_cur / t_next) # tamanho do passo em -log(sigma)
+        if den_prev is None:
+            den = denoised # primeiro passo: 1a ordem (igual ao DDIM)
+        else:
+            r = h_prev / h
+            den = (1 + 1 / (2 * r)) * denoised - (1 / (2 * r)) * den_prev
+        # Passo exato na parte linear: x_next = (s'/s) x + (1 - s'/s) D
+        x_next = (t_next / t_cur) * x_cur + (1 - t_next / t_cur) * den
+
+        den_prev, h_prev = denoised, h
+
+    return x_next
+
+#----------------------------------------------------------------------------
 # Generalized ablation sampler, representing the superset of all sampling
 # methods discussed in the paper.
 
@@ -279,7 +321,7 @@ def parse_int_list(s):
 @click.option('--S_max', 'S_max',          help='Stoch. max noise level', metavar='FLOAT',                          type=click.FloatRange(min=0), default='inf', show_default=True)
 @click.option('--S_noise', 'S_noise',      help='Stoch. noise inflation', metavar='FLOAT',                          type=float, default=1, show_default=True)
 
-@click.option('--sampler', 'sampler_name', help='Sampler: edm (Heun) ou ab2 (modificacao)', metavar='edm|ab2',   type=click.Choice(['edm', 'ab2']), default='edm', show_default=True)
+@click.option('--sampler', 'sampler_name', help='Sampler: edm (Heun), ab2 ou ab2log', metavar='edm|ab2|ab2log', type=click.Choice(['edm', 'ab2', 'ab2log']), default='edm', show_default=True)
 @click.option('--solver',                  help='Ablate ODE solver', metavar='euler|heun',                          type=click.Choice(['euler', 'heun']))
 @click.option('--disc', 'discretization',  help='Ablate time step discretization {t_i}', metavar='vp|ve|iddpm|edm', type=click.Choice(['vp', 've', 'iddpm', 'edm']))
 @click.option('--schedule',                help='Ablate noise schedule sigma(t)', metavar='vp|ve|linear',           type=click.Choice(['vp', 've', 'linear']))
@@ -343,6 +385,8 @@ def main(network_pkl, outdir, subdirs, seeds, class_idx, max_batch_size, sampler
         sampler_fn = ablation_sampler if have_ablation_kwargs else edm_sampler
         if sampler_name == 'ab2':
             sampler_fn = ab2_sampler
+        elif sampler_name == 'ab2log':
+            sampler_fn = ab2log_sampler
         images = sampler_fn(net, latents, class_labels, randn_like=rnd.randn_like, **sampler_kwargs)
 
         # Save images.
